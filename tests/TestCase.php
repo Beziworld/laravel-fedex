@@ -29,7 +29,7 @@ abstract class TestCase extends Orchestra
     protected function defineEnvironment($app): void
     {
         $app['config']->set('cache.default', 'array');
-        $app['config']->set('fedex.retry_delay', 0);
+        $app['config']->set('fedex.retry.sleep', 1);
         $app['config']->set('fedex.webhook.enabled', true);
         $app['config']->set('fedex.webhook.security_token', self::WEBHOOK_TOKEN);
         $app['config']->set('fedex.connections.default', [

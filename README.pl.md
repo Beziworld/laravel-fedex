@@ -173,6 +173,20 @@ Trasa weryfikuje nagłówek `fdx-signature` (Base64 z HMAC-SHA256 surowej treśc
 zgodnie z przykładowym kodem FedEx) i odpowiada 401, gdy podpis się nie zgadza. Wyłącz tę ścieżkę z weryfikacji CSRF,
 jeśli aplikacja ją tam stosuje. `SignatureVerifier` można też użyć we własnym kontrolerze.
 
+Oprócz `TrackingWebhookReceived` (każdy poprawny webhook) trasa wysyła `ShipmentStatusChanged`, gdy kod zdarzenia
+paczki różni się od ostatnio otrzymanego, więc powtórzone dostarczenia tego samego statusu są pomijane. Zdarzenie
+zawiera `trackingNumber`, zdarzenie webhooka `event` (`WebhookEvent`), `status` i `previousStatus` (kody zdarzeń FedEx,
+np. `IT` lub `DL`; `null` dla pierwszego statusu) oraz nazwę połączenia `connection`, w tym samym kształcie co
+w pozostałych pakietach kurierskich autora. Ostatni kod każdego numeru jest trzymany w `FEDEX_TRACKING_CACHE_STORE`
+przez `FEDEX_TRACKING_TTL` sekund (30 dni). FedEx sam wysyła statusy, więc pakiet nie ma komendy odpytującej.
+
+```php
+use Beziworld\Fedex\Events\ShipmentStatusChanged;
+
+Event::listen(fn (ShipmentStatusChanged $change) => $change->event->status() === TrackingStatus::Delivered
+    && Order::where('fedex_tracking_number', $change->trackingNumber)->update(['delivered_at' => $change->event->occurredAt]));
+```
+
 ## Adresy, placówki i kurier
 
 ```php
@@ -198,7 +212,7 @@ Fedex::using(['client_id' => $tenant->fedex_key, 'client_secret' => $tenant->fed
 
 ## Zdarzenia
 
-`ShipmentCreated`, `ShipmentCancelled`, `PickupScheduled` i `TrackingWebhookReceived` (przestrzeń nazw
+`ShipmentCreated`, `ShipmentCancelled`, `PickupScheduled`, `TrackingWebhookReceived` i `ShipmentStatusChanged` (przestrzeń nazw
 `Beziworld\Fedex\Events`).
 
 ## Błędy
@@ -210,10 +224,41 @@ Fedex::using(['client_id' => $tenant->fedex_key, 'client_secret' => $tenant->fed
 | `WebhookSignatureException` | webhook bez poprawnego `fdx-signature` |
 | `InvalidConfiguration` | brak danych dostępowych, numeru konta, nadawcy, odbiorcy, usługi lub paczek |
 
-Wszystkie dziedziczą po `FedexException`. Wywołania tylko do odczytu są ponawiane po błędach połączenia i HTTP 5xx
-(`FEDEX_RETRIES`); przesyłki, anulowania, zamówienia kuriera i subskrypcje powiadomień nigdy nie są ponawiane
+Wszystkie dziedziczą po `FedexException`. Wywołania tylko do odczytu są ponawiane po błędach połączenia, HTTP 5xx
+i HTTP 429 bez Retry-After (`FEDEX_RETRY_ATTEMPTS`); przesyłki, anulowania, zamówienia kuriera i subskrypcje powiadomień nigdy nie są ponawiane
 automatycznie. Żądanie odrzucone kodem HTTP 401 jest powtarzane raz z nowym tokenem. FedEx blokuje adres IP na
 dziesięć minut (HTTP 403), gdy tokeny są pobierane zbyt często, dlatego pakiet trzyma je w cache i pobiera pod blokadą.
+
+## Testy w aplikacji
+
+`Fedex::fake()` podmienia odpowiedzi FedEx (także token OAuth) na przygotowane, dla hosta sandbox i produkcyjnego,
+więc w testach działa prawdziwy klient, buildery i obiekty danych, bez połączenia z siecią. Asercje widzą tylko
+zapytania wysłane do FedEx.
+
+```php
+use Beziworld\Fedex\Facades\Fedex;
+
+Fedex::fake();                                                         // przesyłka, anulowanie, wyceny, śledzenie
+Fedex::fake(['/track/v1/trackingnumbers' => ['output' => [...]]]);     // nadpisanie dowolnego endpointu
+
+Fedex::assertShipmentCreated(fn (array $body) => $body['requestedShipment']['serviceType'] === 'FEDEX_INTERNATIONAL_PRIORITY');
+Fedex::assertShipmentCancelled('794953535000');
+Fedex::assertPickupScheduled();
+Fedex::assertSentCount(3);
+Fedex::assertNothingSent();
+```
+
+## Niezawodność i diagnostyka
+
+- **Ponawianie:** odczyty (śledzenie, wycena, walidacja adresów, placówki, dostępność kuriera) i żądania tokenu są
+  ponawiane po błędach połączenia, HTTP 5xx i HTTP 429 bez Retry-After, z rosnącym opóźnieniem (`FEDEX_RETRY_ATTEMPTS=3`,
+  `FEDEX_RETRY_SLEEP=200` ms, `1` wyłącza). Przesyłki, anulowania, zamówienia kuriera i subskrypcje powiadomień są
+  wysyłane dokładnie raz.
+- **Logi:** `FEDEX_LOG_CHANNEL` wskazuje kanał logów, do którego trafia metoda, URL, status i czas każdego zapytania.
+  Treść, nagłówki i dane dostępowe nigdy nie są logowane.
+- **Sprawdzenie połączenia:** `php artisan fedex:ping` (alias `fedex:check`) pobiera token dla każdego połączenia.
+- **About:** `php artisan about` pokazuje środowisko, obecność danych dostępowych, liczbę połączeń, trasę webhooka
+  i kanał logów.
 
 ## Rozwój
 

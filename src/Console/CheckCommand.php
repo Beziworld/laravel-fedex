@@ -10,11 +10,17 @@ use Illuminate\Console\Command;
 
 /**
  * Verifies the OAuth credentials of one or every configured connection without side effects.
+ *
+ * A token request is the cheapest authenticated call of the FedEx APIs, so
+ * the command also serves as the "fedex:ping" health check.
  */
 final class CheckCommand extends Command
 {
     /** @var string */
     protected $signature = 'fedex:check {connection? : Connection name; every connection when omitted}';
+
+    /** @var array<string> */
+    protected $aliases = ['fedex:ping'];
 
     /** @var string */
     protected $description = 'Request a FedEx OAuth token for the configured connections';

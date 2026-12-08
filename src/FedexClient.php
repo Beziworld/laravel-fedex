@@ -21,7 +21,9 @@ use Beziworld\Fedex\Events\ShipmentCreated;
 use Beziworld\Fedex\Exceptions\ApiException;
 use Beziworld\Fedex\Exceptions\AuthenticationException;
 use Beziworld\Fedex\Shipments\ShipmentBuilder;
+use Beziworld\Fedex\Support\HttpLogger;
 use Beziworld\Fedex\Support\Payload;
+use Beziworld\Fedex\Support\RetryPolicy;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Contracts\Cache\LockProvider;
@@ -33,6 +35,7 @@ use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
 use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
+use Psr\Log\LoggerInterface;
 
 /**
  * Client of the FedEx REST APIs for one project and account.
@@ -40,8 +43,8 @@ use Illuminate\Support\Str;
  * Access tokens are cached and requested under a cache lock: FedEx
  * penalises a public IP that requests tokens too often with ten minutes of
  * HTTP 403. Read-only calls (rating, tracking, address validation,
- * locations, pickup availability) are retried on connection errors and
- * HTTP 5xx; shipments, cancellations and pickups are sent exactly once. A
+ * locations, pickup availability) and token requests are retried on
+ * connection errors, HTTP 429 and 5xx with an exponential delay; shipments, cancellations and pickups are sent exactly once. A
  * request rejected with HTTP 401 is repeated once with a new token.
  */
 final class FedexClient
@@ -54,6 +57,7 @@ final class FedexClient
         private readonly Repository $cache,
         private readonly ?Dispatcher $events = null,
         private readonly string $connection = 'default',
+        private readonly ?LoggerInterface $logger = null,
     ) {}
 
     public function config(): FedexConfig
@@ -410,12 +414,18 @@ final class FedexClient
         }
 
         try {
-            $response = $this->http->createPendingRequest()
+            $request = $this->http->createPendingRequest()
                 ->baseUrl($this->config->baseUrl())
                 ->timeout($this->config->timeout)
                 ->acceptJson()
-                ->asForm()
-                ->post('/oauth/token', $form);
+                ->asForm();
+
+            if ($this->logger !== null) {
+                $request->withMiddleware(HttpLogger::middleware($this->logger, 'FedEx'));
+            }
+
+            // A token request has no side effects, so it is safe to repeat.
+            $response = $this->config->retryPolicy()->apply($request)->post('/oauth/token', $form);
         } catch (ConnectionException $exception) {
             throw ApiException::transport($exception);
         }
@@ -501,7 +511,9 @@ final class FedexClient
      */
     private function send(string $method, string $path, array $body = [], bool $write = false): Response
     {
-        $attempts = $write ? 1 : $this->config->retries + 1;
+        // Calls that create or cancel something are sent once; only reads are repeated after a transient failure.
+        $policy = $this->config->retryPolicy();
+        $attempts = $write ? 1 : $policy->attempts;
         $refreshed = false;
 
         for ($attempt = 1; ; $attempt++) {
@@ -509,7 +521,7 @@ final class FedexClient
                 $response = $this->api()->send($method, $path, $body === [] ? [] : ['json' => $body]);
             } catch (ConnectionException $exception) {
                 if ($attempt < $attempts) {
-                    Sleep::usleep($this->config->retryDelayMs * 1000);
+                    Sleep::usleep($policy->delay($attempt) * 1000);
 
                     continue;
                 }
@@ -530,8 +542,8 @@ final class FedexClient
                 continue;
             }
 
-            if ($response->serverError() && $attempt < $attempts) {
-                Sleep::usleep($this->config->retryDelayMs * 1000);
+            if (RetryPolicy::isTransientResponse($response) && $attempt < $attempts) {
+                Sleep::usleep($policy->delay($attempt) * 1000);
 
                 continue;
             }
@@ -544,7 +556,13 @@ final class FedexClient
 
     private function api(): PendingRequest
     {
-        return $this->http->createPendingRequest()
+        $request = $this->http->createPendingRequest();
+
+        if ($this->logger !== null) {
+            $request->withMiddleware(HttpLogger::middleware($this->logger, 'FedEx'));
+        }
+
+        return $request
             ->baseUrl($this->config->baseUrl())
             ->timeout($this->config->timeout)
             ->withToken($this->accessToken())

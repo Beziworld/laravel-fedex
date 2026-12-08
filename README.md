@@ -171,6 +171,20 @@ The route verifies the `fdx-signature` header (Base64 HMAC-SHA256 of the raw bod
 the FedEx sample code) and answers 401 when it does not match. Exclude the path from CSRF verification if your
 application applies it to this route. `SignatureVerifier` can also be used in your own controller.
 
+Besides `TrackingWebhookReceived` (every valid webhook), the route dispatches `ShipmentStatusChanged` when the event
+code of a package differs from the last one received, so repeated deliveries of one status are ignored. The event
+carries `trackingNumber`, the webhook `event` (`WebhookEvent`), `status` and `previousStatus` (FedEx event codes such
+as `IT` or `DL`, `null` for the first status) and the `connection` name, the same shape as in the other courier
+packages of the author. The last code of every number is kept in `FEDEX_TRACKING_CACHE_STORE` for
+`FEDEX_TRACKING_TTL` seconds (30 days). FedEx pushes the statuses, so the package has no polling command.
+
+```php
+use Beziworld\Fedex\Events\ShipmentStatusChanged;
+
+Event::listen(fn (ShipmentStatusChanged $change) => $change->event->status() === TrackingStatus::Delivered
+    && Order::where('fedex_tracking_number', $change->trackingNumber)->update(['delivered_at' => $change->event->occurredAt]));
+```
+
 ## Addresses, locations and pickups
 
 ```php
@@ -196,7 +210,7 @@ Fedex::using(['client_id' => $tenant->fedex_key, 'client_secret' => $tenant->fed
 
 ## Events
 
-`ShipmentCreated`, `ShipmentCancelled`, `PickupScheduled` and `TrackingWebhookReceived` (namespace
+`ShipmentCreated`, `ShipmentCancelled`, `PickupScheduled`, `TrackingWebhookReceived` and `ShipmentStatusChanged` (namespace
 `Beziworld\Fedex\Events`).
 
 ## Errors
@@ -208,10 +222,44 @@ Fedex::using(['client_id' => $tenant->fedex_key, 'client_secret' => $tenant->fed
 | `WebhookSignatureException` | a webhook without a valid `fdx-signature` |
 | `InvalidConfiguration` | missing credentials, account number, shipper, recipient, service or parcels |
 
-All extend `FedexException`. Read-only calls are retried on connection errors and HTTP 5xx (`FEDEX_RETRIES`);
+All extend `FedexException`. Read-only calls are retried on connection errors, HTTP 5xx and HTTP 429 without Retry-After (`FEDEX_RETRY_ATTEMPTS`);
 shipments, cancellations, pickups and notification subscriptions are never retried automatically. A request rejected
 with HTTP 401 is repeated once with a new token. FedEx blocks an IP for ten minutes (HTTP 403) when tokens are requested
 too often, so tokens are cached and requested under a cache lock.
+
+## Testing your application
+
+`Fedex::fake()` replaces FedEx responses (including the OAuth token) with canned ones for both the sandbox and
+production hosts, so the real client, builders and data objects run in your tests without network access. Assertions
+see only requests sent to FedEx.
+
+```php
+use Beziworld\Fedex\Facades\Fedex;
+
+Fedex::fake();                                                         // shipment, cancel, rates, tracking, pickups
+Fedex::fake(['/track/v1/trackingnumbers' => ['output' => [...]]]);     // override any endpoint
+
+$this->post('/orders/7/ship');
+
+Fedex::assertShipmentCreated(fn (array $body) => $body['requestedShipment']['serviceType'] === 'FEDEX_INTERNATIONAL_PRIORITY');
+Fedex::assertShipmentCancelled('794953535000');
+Fedex::assertPickupScheduled();
+Fedex::assertSent(fn (Illuminate\Http\Client\Request $request) => str_contains($request->url(), '/track/'));
+Fedex::assertSentCount(3);
+Fedex::assertNothingSent();
+```
+
+## Reliability and diagnostics
+
+- **Retries:** reads (tracking, rating, address validation, locations, pickup availability) and token requests are
+  retried after connection errors, HTTP 5xx and HTTP 429 without Retry-After, with an exponential delay (`FEDEX_RETRY_ATTEMPTS=3`,
+  `FEDEX_RETRY_SLEEP=200` ms, `1` disables it). Shipments, cancellations, pickups and notification subscriptions are
+  sent exactly once.
+- **Logging:** set `FEDEX_LOG_CHANNEL` to a log channel to record the method, URL, status and duration of every
+  request. Bodies, headers and credentials are never logged.
+- **Health check:** `php artisan fedex:ping` (alias of `fedex:check`) requests a token for every connection.
+- **About:** `php artisan about` shows the environment, whether credentials are set, the number of connections, the
+  webhook route and the log channel.
 
 ## Development
 

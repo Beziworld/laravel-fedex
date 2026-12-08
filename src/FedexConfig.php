@@ -8,6 +8,7 @@ use Beziworld\Fedex\Data\Party;
 use Beziworld\Fedex\Enums\LabelFormat;
 use Beziworld\Fedex\Exceptions\InvalidConfiguration;
 use Beziworld\Fedex\Support\Payload;
+use Beziworld\Fedex\Support\RetryPolicy;
 
 /**
  * Validated, immutable configuration of one FedEx connection (project and account).
@@ -24,6 +25,10 @@ final readonly class FedexConfig
 
     public const string UNITS_IMPERIAL = 'imperial';
 
+    /**
+     * @param int $retries Additional attempts of requests that are safe to repeat (retry.attempts minus one).
+     * @param int $retryDelayMs Delay before the first retry in milliseconds, doubled for every next one.
+     */
     public function __construct(
         public string $clientId,
         #[\SensitiveParameter]
@@ -41,7 +46,7 @@ final readonly class FedexConfig
         public string $locale = 'en_US',
         public int $timeout = 30,
         public int $retries = 2,
-        public int $retryDelayMs = 500,
+        public int $retryDelayMs = 200,
         public ?string $cacheStore = null,
         public string $cachePrefix = 'fedex',
     ) {}
@@ -79,6 +84,11 @@ final readonly class FedexConfig
         $shipper = is_array($config['shipper'] ?? null) && Payload::string($config['shipper'], 'name') !== null ? Party::fromArray($config['shipper']) : null;
         $cache = is_array($config['cache'] ?? null) ? $config['cache'] : [];
         $int = static fn(string $key, int $default, int $min): int => is_numeric($config[$key] ?? null) ? max($min, (int) $config[$key]) : $default;
+        $retry = is_array($config['retry'] ?? null) ? $config['retry'] : [];
+
+        // The flat "retries" and "retry_delay" keys only exist in configuration files published by earlier releases.
+        $attempts = is_numeric($config['retries'] ?? null) ? (int) $config['retries'] + 1 : (is_numeric($retry['attempts'] ?? null) ? (int) $retry['attempts'] : 3);
+        $sleep = is_numeric($config['retry_delay'] ?? null) ? (int) $config['retry_delay'] : (is_numeric($retry['sleep'] ?? null) ? (int) $retry['sleep'] : 200);
 
         return new self(
             clientId: Payload::string($config, 'client_id') ?? throw InvalidConfiguration::missing('client_id', 'FEDEX_CLIENT_ID'),
@@ -94,11 +104,19 @@ final readonly class FedexConfig
             labelStock: Payload::string($config, 'label_stock'),
             locale: Payload::string($config, 'locale') ?? 'en_US',
             timeout: $int('timeout', 30, 1),
-            retries: $int('retries', 2, 0),
-            retryDelayMs: $int('retry_delay', 500, 0),
+            retries: max(0, $attempts - 1),
+            retryDelayMs: max(0, $sleep),
             cacheStore: Payload::string($cache, 'store'),
             cachePrefix: Payload::string($cache, 'prefix') ?? 'fedex',
         );
+    }
+
+    /**
+     * Retry rules for requests that are safe to repeat.
+     */
+    public function retryPolicy(): RetryPolicy
+    {
+        return new RetryPolicy($this->retries + 1, $this->retryDelayMs);
     }
 
     public function baseUrl(): string

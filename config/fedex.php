@@ -77,20 +77,31 @@ return [
     | Transport
     |--------------------------------------------------------------------------
     |
-    | Read-only calls are retried "retries" times on connection errors and
-    | HTTP 5xx, waiting "retry_delay" milliseconds; shipments,
-    | cancellations and pickups are never retried. Tokens (valid for one
-    | hour) are cached in the given store; FedEx blocks an IP for ten
-    | minutes when tokens are requested too often, so use a shared store
-    | (redis, database) when several processes call the API.
+    | Read-only calls (tracking, rating, address validation, locations,
+    | pickup availability) and token requests are retried on connection
+    | errors, HTTP 429 and 5xx with an exponential delay: "attempts" is the
+    | total number of tries (1 disables retrying), "sleep" the first delay
+    | in milliseconds. Shipments, cancellations and pickups are never
+    | retried. Tokens (valid for one hour) are cached in the given store;
+    | FedEx blocks an IP for ten minutes when tokens are requested too
+    | often, so use a shared store (redis, database) when several processes
+    | call the API.
+    |
+    | Set a log channel to record the method, URL, status and duration of
+    | every request. Bodies, headers and credentials are never logged.
     |
     */
 
     'timeout' => (int) env('FEDEX_TIMEOUT', 30),
 
-    'retries' => (int) env('FEDEX_RETRIES', 2),
+    'retry' => [
+        'attempts' => (int) env('FEDEX_RETRY_ATTEMPTS', 3),
+        'sleep' => (int) env('FEDEX_RETRY_SLEEP', 200),
+    ],
 
-    'retry_delay' => (int) env('FEDEX_RETRY_DELAY', 500),
+    'log' => [
+        'channel' => env('FEDEX_LOG_CHANNEL'),
+    ],
 
     'cache' => [
         'store' => env('FEDEX_CACHE_STORE'),
@@ -105,7 +116,10 @@ return [
     | Shipment visibility webhooks are configured in the FedEx developer
     | portal with an HTTPS URL and a security token (26 to 100 characters).
     | When enabled, POST {path} verifies the fdx-signature header and
-    | dispatches Beziworld\Fedex\Events\TrackingWebhookReceived.
+    | dispatches Beziworld\Fedex\Events\TrackingWebhookReceived for every
+    | webhook and ShipmentStatusChanged when the event code of a package
+    | differs from the last one received. The last code of every tracking
+    | number is kept in "tracking.cache_store" for "tracking.ttl" seconds.
     |
     */
 
@@ -115,6 +129,11 @@ return [
         'security_token' => env('FEDEX_WEBHOOK_TOKEN'),
         'connection' => env('FEDEX_WEBHOOK_CONNECTION', 'default'),
         'middleware' => [],
+    ],
+
+    'tracking' => [
+        'cache_store' => env('FEDEX_TRACKING_CACHE_STORE'),
+        'ttl' => (int) env('FEDEX_TRACKING_TTL', 60 * 60 * 24 * 30),
     ],
 
 ];
